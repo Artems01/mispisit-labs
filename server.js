@@ -1,14 +1,27 @@
 const express = require('express');
 const path = require('path');
-const { Pool } = require('pg');
+const knex = require('knex');
 
 const app = express();
 const PORT = process.env.PORT || 8080;
-const APP_VERSION = '0.0.5';
+const APP_VERSION = '0.0.6';
 
-const pool = new Pool({
-    connectionString: process.env.DATABASE_URL || 'postgres://app:app@db:5432/app'
+const db = knex({
+    client: 'pg',
+    connection: process.env.DATABASE_URL || 'postgres://app:app@db:5432/app',
+    migrations: {
+        directory: path.join(__dirname, 'migrations')
+    }
 });
+
+const PARTS_OF_SPEECH = [
+    'Не указано',
+    'Существительное',
+    'Глагол',
+    'Прилагательное',
+    'Наречие',
+    'Фраза / выражение'
+];
 
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
@@ -28,10 +41,11 @@ function formatCurrentDate() {
 }
 
 async function getUnreadNotificationsCount() {
-    const res = await pool.query(
-        'SELECT COUNT(*)::int AS cnt FROM word_notifications WHERE read_at IS NULL'
-    );
-    return res.rows[0]?.cnt ?? 0;
+    const row = await db('word_notifications')
+        .whereNull('read_at')
+        .count({ cnt: '*' })
+        .first();
+    return Number(row?.cnt ?? 0);
 }
 
 function renderLayout({ title, activeNav, unreadCount = 0, content }) {
@@ -80,28 +94,12 @@ function renderLayout({ title, activeNav, unreadCount = 0, content }) {
 async function initDatabase(retries = 15, delayMs = 2000) {
     for (let attempt = 1; attempt <= retries; attempt++) {
         try {
-            await pool.query(`
-                CREATE TABLE IF NOT EXISTS words (
-                    id SERIAL PRIMARY KEY,
-                    word VARCHAR(255) NOT NULL,
-                    translation VARCHAR(255) NOT NULL,
-                    example TEXT NOT NULL DEFAULT '',
-                    created_at VARCHAR(64) NOT NULL
-                );
-            `);
-            await pool.query(`
-                CREATE TABLE IF NOT EXISTS word_notifications (
-                    id SERIAL PRIMARY KEY,
-                    word_id INTEGER NOT NULL UNIQUE REFERENCES words(id) ON DELETE CASCADE,
-                    event_type VARCHAR(64) NOT NULL DEFAULT 'word_added',
-                    created_at VARCHAR(64) NOT NULL,
-                    read_at VARCHAR(64) NULL
-                );
-            `);
-            console.log('Database connected and schema is ready.');
+            await db.raw('SELECT 1');
+            await db.migrate.latest();
+            console.log('Database connected and migrations are up to date.');
             return;
         } catch (err) {
-            console.log(`Waiting for PostgreSQL (attempt ${attempt}/${retries}): ${err.message}`);
+            console.log(`Waiting for PostgreSQL / migrations (attempt ${attempt}/${retries}): ${err.message}`);
             if (attempt === retries) {
                 throw err;
             }
@@ -138,15 +136,15 @@ app.get('/', async (req, res) => {
 app.get('/words', async (req, res) => {
     try {
         const unreadCount = await getUnreadNotificationsCount();
-        const result = await pool.query(
-            'SELECT id, word, translation, example, created_at FROM words ORDER BY id ASC'
-        );
-        const words = result.rows;
+        const words = await db('words')
+            .select('id', 'word', 'translation', 'part_of_speech', 'example', 'created_at')
+            .orderBy('id', 'asc');
 
         const listMarkup = words.length > 0
             ? words.map((w) => `
                 <article class="word-card">
                     <h2>${escapeHtml(w.word)} — ${escapeHtml(w.translation)}</h2>
+                    <p class="word-example"><strong>Часть речи:</strong> ${escapeHtml(w.part_of_speech || 'Не указано')}</p>
                     <p class="word-example">${escapeHtml(w.example || 'Пример не указан')}</p>
                     <div class="word-meta">
                         <span>Добавлено: ${escapeHtml(w.created_at)}</span>
@@ -184,6 +182,10 @@ app.get('/words', async (req, res) => {
 // 3. Форма добавления слова (/words/new)
 app.get('/words/new', async (req, res) => {
     const unreadCount = await getUnreadNotificationsCount().catch(() => 0);
+    const optionsHtml = PARTS_OF_SPEECH
+        .map((part) => `<option value="${escapeHtml(part)}">${escapeHtml(part)}</option>`)
+        .join('');
+
     const html = renderLayout({
         title: 'Добавить слово',
         activeNav: 'new',
@@ -204,6 +206,12 @@ app.get('/words/new', async (req, res) => {
                         <input id="translation" type="text" name="translation" placeholder="Например: Устойчивость">
                     </div>
                     <div class="form-group">
+                        <label for="part_of_speech">Часть речи</label>
+                        <select id="part_of_speech" name="part_of_speech" style="width: 100%; padding: 10px 12px; font-size: 15px; font-family: inherit; border: 1px solid #cbd5e1; border-radius: 8px; background: var(--surface); color: var(--text);">
+                            ${optionsHtml}
+                        </select>
+                    </div>
+                    <div class="form-group">
                         <label for="example">Пример использования</label>
                         <textarea id="example" name="example" placeholder="Короткий пример предложения (необязательно)"></textarea>
                     </div>
@@ -220,42 +228,47 @@ app.get('/words/new', async (req, res) => {
 
 // Обработка отправки формы (создание записи и уведомления в PostgreSQL)
 app.post('/words', async (req, res) => {
-    const { word, translation, example } = req.body;
+    const { word, translation, part_of_speech, example } = req.body;
 
     if (!word || !translation || word.trim() === '' || translation.trim() === '') {
         return res.redirect('/action-error?reason=empty_fields');
     }
 
-    const client = await pool.connect();
+    const trx = await db.transaction();
     try {
         const cleanWord = word.trim();
         const cleanTranslation = translation.trim();
+        const cleanPartOfSpeech = part_of_speech && part_of_speech.trim() !== ''
+            ? part_of_speech.trim()
+            : 'Не указано';
         const cleanExample = example ? example.trim() : '';
         const createdAt = formatCurrentDate();
 
-        await client.query('BEGIN');
-        const insertResult = await client.query(
-            `INSERT INTO words (word, translation, example, created_at)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id`,
-            [cleanWord, cleanTranslation, cleanExample, createdAt]
-        );
-        const newId = insertResult.rows[0].id;
+        const [inserted] = await trx('words')
+            .insert({
+                word: cleanWord,
+                translation: cleanTranslation,
+                part_of_speech: cleanPartOfSpeech,
+                example: cleanExample,
+                created_at: createdAt
+            })
+            .returning('id');
 
-        await client.query(
-            `INSERT INTO word_notifications (word_id, event_type, created_at, read_at)
-             VALUES ($1, 'word_added', $2, NULL)`,
-            [newId, createdAt]
-        );
-        await client.query('COMMIT');
+        const newId = inserted.id ?? inserted;
 
+        await trx('word_notifications').insert({
+            word_id: newId,
+            event_type: 'word_added',
+            created_at: createdAt,
+            read_at: null
+        });
+
+        await trx.commit();
         res.redirect(`/words/${newId}`);
     } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        await trx.rollback().catch(() => {});
         console.error('Error inserting word and notification:', err);
         res.redirect('/action-error?reason=db_error');
-    } finally {
-        client.release();
     }
 });
 
@@ -268,11 +281,10 @@ app.get('/words/:id', async (req, res) => {
 
     try {
         const unreadCount = await getUnreadNotificationsCount();
-        const result = await pool.query(
-            'SELECT id, word, translation, example, created_at FROM words WHERE id = $1',
-            [wordId]
-        );
-        const word = result.rows[0];
+        const word = await db('words')
+            .select('id', 'word', 'translation', 'part_of_speech', 'example', 'created_at')
+            .where({ id: wordId })
+            .first();
 
         if (!word) {
             return res.redirect('/action-error?reason=not_found');
@@ -290,8 +302,11 @@ app.get('/words/:id', async (req, res) => {
                 <section class="panel">
                     <span class="version-badge">Запись #${word.id}</span>
                     <h2 style="margin: 12px 0 6px; font-size: 28px;">${escapeHtml(word.word)}</h2>
-                    <p style="margin: 0 0 16px; font-size: 20px; font-weight: 600; color: var(--primary-hover);">
+                    <p style="margin: 0 0 12px; font-size: 20px; font-weight: 600; color: var(--primary-hover);">
                         ${escapeHtml(word.translation)}
+                    </p>
+                    <p style="margin: 0 0 12px; color: var(--text);">
+                        <strong>Часть речи:</strong> ${escapeHtml(word.part_of_speech || 'Не указано')}
                     </p>
                     <p style="margin: 0 0 16px; color: var(--muted);">
                         <strong>Пример:</strong> ${escapeHtml(word.example || 'Пример не указан')}
@@ -312,20 +327,19 @@ app.get('/words/:id', async (req, res) => {
 // 5. Экран уведомлений (/notifications)
 app.get('/notifications', async (req, res) => {
     try {
-        const result = await pool.query(`
-            SELECT
-                n.id,
-                n.word_id,
-                n.event_type,
-                n.created_at,
-                n.read_at,
-                w.word,
-                w.translation
-            FROM word_notifications n
-            JOIN words w ON w.id = n.word_id
-            ORDER BY n.id DESC
-        `);
-        const items = result.rows;
+        const items = await db('word_notifications as n')
+            .join('words as w', 'w.id', 'n.word_id')
+            .select(
+                'n.id',
+                'n.word_id',
+                'n.event_type',
+                'n.created_at',
+                'n.read_at',
+                'w.word',
+                'w.translation'
+            )
+            .orderBy('n.id', 'desc');
+
         const unreadCount = items.filter((item) => !item.read_at).length;
 
         const listMarkup = items.length > 0
@@ -387,12 +401,10 @@ app.post('/notifications/:id/read', async (req, res) => {
 
     try {
         const readAt = formatCurrentDate();
-        await pool.query(
-            `UPDATE word_notifications
-             SET read_at = $1
-             WHERE id = $2 AND read_at IS NULL`,
-            [readAt, notifId]
-        );
+        await db('word_notifications')
+            .where({ id: notifId })
+            .whereNull('read_at')
+            .update({ read_at: readAt });
         res.redirect('/notifications');
     } catch (err) {
         console.error('Error marking notification as read:', err);

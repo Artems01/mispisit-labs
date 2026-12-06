@@ -1,6 +1,6 @@
 {
   "name": "wordmaster",
-  "version": "0.0.5",
+  "version": "0.0.6",
   "private": true,
   "description": "WordMaster - помощник по изучению иностранных слов",
   "main": "server.js",
@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "express": "5.1.0",
+    "knex": "3.1.0",
     "pg": "8.13.1"
   }
 }

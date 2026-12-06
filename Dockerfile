@@ -7,6 +7,7 @@ RUN npm install --omit=dev
 
 COPY server.js ./
 COPY public/ ./public/
+COPY migrations/ ./migrations/
 
 ENV NODE_ENV=production
 ENV PORT=8080

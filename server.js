@@ -4,7 +4,7 @@ const knex = require('knex');
 
 const app = express();
 const PORT = process.env.PORT || 8080;
-const APP_VERSION = '0.0.6';
+const APP_VERSION = '0.0.7';
 
 const db = knex({
     client: 'pg',
@@ -132,13 +132,34 @@ app.get('/', async (req, res) => {
     res.send(html);
 });
 
-// 2. Просмотр списка слов (/words)
+// 2. Просмотр списка слов (/words) с фильтрацией по части речи
 app.get('/words', async (req, res) => {
     try {
         const unreadCount = await getUnreadNotificationsCount();
-        const words = await db('words')
-            .select('id', 'word', 'translation', 'part_of_speech', 'example', 'created_at')
-            .orderBy('id', 'asc');
+        const rawPart = typeof req.query.part_of_speech === 'string'
+            ? req.query.part_of_speech.trim()
+            : '';
+        const selectedPart = PARTS_OF_SPEECH.includes(rawPart) ? rawPart : '';
+
+        let query = db('words')
+            .select('id', 'word', 'translation', 'part_of_speech', 'example', 'created_at');
+
+        if (selectedPart) {
+            query = query.where('part_of_speech', selectedPart);
+        }
+
+        const words = await query.orderBy('id', 'asc');
+
+        const filterOptionsHtml = [
+            `<option value=""${selectedPart === '' ? ' selected' : ''}>Все части речи</option>`,
+            ...PARTS_OF_SPEECH.map((part) => (
+                `<option value="${escapeHtml(part)}"${selectedPart === part ? ' selected' : ''}>${escapeHtml(part)}</option>`
+            ))
+        ].join('');
+
+        const filterInfoHtml = selectedPart
+            ? `<p class="word-example" style="margin: 10px 0 0;">Фильтр по части речи: <strong>${escapeHtml(selectedPart)}</strong> (найдено: ${words.length})</p>`
+            : '';
 
         const listMarkup = words.length > 0
             ? words.map((w) => `
@@ -154,9 +175,17 @@ app.get('/words', async (req, res) => {
             `).join('')
             : `
                 <section class="empty-state">
-                    <h2>Слов пока нет</h2>
-                    <p>В словаре ещё нет записей. Добавьте первое слово, чтобы оно появилось в списке и сохранилось в базе.</p>
-                    <a href="/words/new" class="btn btn-primary">+ Добавить первое слово</a>
+                    <h2>${selectedPart ? 'Подходящих слов не найдено' : 'Слов пока нет'}</h2>
+                    <p>${
+                        selectedPart
+                            ? `По части речи «${escapeHtml(selectedPart)}» записей нет. Выберите другую часть речи или сбросьте фильтр.`
+                            : 'В словаре ещё нет записей. Добавьте первое слово, чтобы оно появилось в списке и сохранилось в базе.'
+                    }</p>
+                    ${
+                        selectedPart
+                            ? '<a href="/words" class="btn btn-secondary">Сбросить фильтр</a>'
+                            : '<a href="/words/new" class="btn btn-primary">+ Добавить первое слово</a>'
+                    }
                 </section>
             `;
 
@@ -169,6 +198,21 @@ app.get('/words', async (req, res) => {
                     <h1>Лента слов (${words.length})</h1>
                     <a href="/words/new" class="btn btn-primary">+ Добавить слово</a>
                 </div>
+                <section class="panel" style="margin-bottom: 18px;">
+                    <form action="/words" method="GET" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end;">
+                        <div class="form-group" style="margin-bottom: 0; min-width: 220px; flex: 1;">
+                            <label for="filter_part_of_speech">Часть речи</label>
+                            <select id="filter_part_of_speech" name="part_of_speech" style="width: 100%; padding: 10px 12px; font-size: 15px; font-family: inherit; border: 1px solid #cbd5e1; border-radius: 8px; background: var(--surface); color: var(--text);">
+                                ${filterOptionsHtml}
+                            </select>
+                        </div>
+                        <div class="actions" style="margin-top: 0; justify-content: flex-start;">
+                            <button type="submit" class="btn btn-primary">Применить</button>
+                            <a href="/words" class="btn btn-secondary">Сбросить</a>
+                        </div>
+                    </form>
+                    ${filterInfoHtml}
+                </section>
                 ${listMarkup}
             `
         });
